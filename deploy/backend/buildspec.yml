@@ -1,0 +1,14 @@
+# AWS CodeBuild: build the backend image and push it to Amazon ECR.
+# Expects REPO_URI (ECR repository URI) and IMAGE_TAG environment variables.
+version: 0.2
+phases:
+  pre_build:
+    commands:
+      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "${REPO_URI%%/*}"
+  build:
+    commands:
+      - docker build -f deploy/backend/Dockerfile -t "$REPO_URI:$IMAGE_TAG" -t "$REPO_URI:latest" .
+  post_build:
+    commands:
+      - docker push "$REPO_URI:$IMAGE_TAG"
+      - docker push "$REPO_URI:latest"

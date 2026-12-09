@@ -80,15 +80,18 @@ def _summarize_live_games(data: Any) -> str:
 def _summarize_standings(data: Any) -> str:
     """Summarize standings data."""
     if isinstance(data, list):
-        team_summaries = []
-        for team in data[:15]:  # Limit to top 15 teams
+        by_conference = {}
+        for team in data:
             name = team.get('TeamName', 'Unknown')
             wins = team.get('WINS', 0)
             losses = team.get('LOSSES', 0)
+            seed = team.get('PlayoffSeed', '?')
             conf = team.get('Conference', '?')
-            team_summaries.append(f"{name} ({conf}): {wins}-{losses}")
-        
-        return f"Standings: {'; '.join(team_summaries)}"
+            by_conference.setdefault(conf, []).append(f"{seed}. {name} {wins}-{losses}")
+
+        return "Standings:\n" + "\n".join(
+            f"{conf}: {'; '.join(teams)}" for conf, teams in by_conference.items()
+        )
     else:
         return str(data)
 

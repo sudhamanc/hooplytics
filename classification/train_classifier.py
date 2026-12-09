@@ -3,6 +3,7 @@ Training Script for NBA Player Tier Classifier
 This script trains the neural network model to classify players into performance tiers.
 """
 
+import copy
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -125,6 +126,8 @@ class PlayerClassifierTrainer:
             [train_size, val_size],
             generator=torch.Generator().manual_seed(42)
         )
+        # Remember the held-out rows so evaluation can use data the model never trained on
+        self.val_indices = list(val_dataset.indices)
         
         # Create dataloaders
         train_loader = DataLoader(
@@ -302,7 +305,8 @@ class PlayerClassifierTrainer:
             # Early stopping check
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
-                best_model_state = model.state_dict().copy()
+                # Deep copy: state_dict() returns live tensors that keep changing as training continues
+                best_model_state = copy.deepcopy(model.state_dict())
                 patience_counter = 0
             else:
                 patience_counter += 1
@@ -449,11 +453,9 @@ def main():
         patience=15
     )
     
-    # Load data for evaluation
+    # Evaluate on the held-out validation rows only (the model never trained on them)
     X, y, feature_names = trainer.load_data()
-    
-    # Evaluate model
-    trainer.evaluate(model, X, y)
+    trainer.evaluate(model, X[trainer.val_indices], y[trainer.val_indices])
     
     # Plot training history
     trainer.plot_training_history()

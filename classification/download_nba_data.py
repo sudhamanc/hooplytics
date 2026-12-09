@@ -29,13 +29,13 @@ class NBADataDownloader:
             self.data_dir = Path(data_dir).resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         
-        # Define seasons to download (last 5 seasons)
+        # Define seasons to download (last 5 complete seasons)
         self.seasons = [
             '2021-22',
             '2022-23',
             '2023-24',
             '2024-25',
-            '2025-26'  # Current season (started Sept 21, 2025)
+            '2025-26'  # Last complete season; only cache complete seasons (GP is a model feature)
         ]
     
     def download_season_data(self, season):

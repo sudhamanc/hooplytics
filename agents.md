@@ -2,7 +2,7 @@
 
 ## Project Summary
 
-Hooplytics is an AI-powered NBA assistant that combines **Google Gemini 2.5 Flash** (LLM), **Model Context Protocol** (MCP) for real-time NBA data, and a **PyTorch neural network** (96.2% accuracy) for player performance tier classification. Users ask basketball questions via a React chat UI, and the system orchestrates LLM reasoning, live NBA stats, and ML inference to produce answers.
+Hooplytics is an AI-powered NBA assistant that combines **Google Gemini 3.1 Flash-Lite** (LLM), **Model Context Protocol** (MCP) for real-time NBA data from ESPN, and a **PyTorch neural network** (92% accuracy on held-out data) for player performance tier classification. Users ask basketball questions via a React chat UI, and the system orchestrates LLM reasoning, live NBA stats, and ML inference to produce answers.
 
 ## Architecture
 
@@ -18,20 +18,22 @@ User → React Frontend (Vite + TypeScript + Tailwind)
 |-----------|----------|---------|
 | Backend API | `backend/main.py` | FastAPI server, Gemini chat loop, MCP client |
 | JSON Sanitizer | `backend/json_sanitizer.py` | Converts JSON tool responses to natural language (prevents Gemini content policy blocks) |
-| MCP Server | `mcp-server/nba_server.py` | 6 MCP tools: live games, standings, player stats, rosters, ML classification, roster aggregation |
+| MCP Server | `mcp-server/nba_server.py` | 7 MCP tools: live games, games with rosters, standings, player stats, rosters, ML classification, roster aggregation |
+| ESPN Client | `mcp-server/espn_client.py` | Fetches and caches NBA data from ESPN's public JSON endpoints |
+| Lambda Deployment | `deploy/backend/` | Dockerfile, Lambda requirements and CodeBuild buildspec for the AWS Lambda backend |
 | ML Model | `classification/player_classifier_model.py` | 3-layer MLP (13→64→32→16→5) with BatchNorm + Dropout |
 | Training Pipeline | `classification/train_classifier.py` | PyTorch training with early stopping and visualization |
 | Data Preprocessing | `classification/data_preprocessing.py` | Feature engineering + 5-tier labeling from composite score |
 | Frontend UI | `frontend/src/components/ChatInterface.tsx` | Two-column glassmorphic chat interface with markdown rendering |
 | Trained Model | `data/models/player_classifier.pth` | Serialized PyTorch weights (~27KB) |
-| Scaler Params | `data/models/scaler_params.json` | StandardScaler mean/std for feature normalization |
+| Scaler Params | `data/scaler_params.json` | StandardScaler mean/std for feature normalization |
 
 ## Tech Stack
 
-- **Backend:** Python 3.13, FastAPI, google-generativeai 0.8.3, MCP 1.1.2
+- **Backend:** Python 3.13, FastAPI, google-genai (model set by `GEMINI_MODEL`, default `gemini-3.1-flash-lite`), MCP 1.x (`mcp<2`; 2.x renamed FastMCP)
 - **Frontend:** React 19, TypeScript 5.9, Vite 7, Tailwind CSS 4
 - **ML:** PyTorch 2.9, scikit-learn, pandas, numpy
-- **Data:** nba_api 1.5.2 (NBA stats), 5 seasons of training data (2021-2026)
+- **Data:** ESPN public JSON endpoints at runtime (stats.nba.com blocks cloud IPs such as AWS Lambda); nba_api for downloading training data locally. Training data: last 5 complete seasons (2021-22 to 2025-26)
 
 ## Development Setup
 
@@ -72,23 +74,23 @@ ALL MCP tool responses must pass through `sanitize_tool_response()` in `backend/
 
 ### 3. Unicode Name Normalization
 
-Player names like Jokić and Dončić require NFD normalization before matching. All name lookups in `mcp-server/nba_server.py` strip diacritics via `unicodedata.normalize('NFD', ...)`.
+Player names like Jokić and Dončić require NFD normalization before matching. All name lookups (`normalize_name()` in `mcp-server/espn_client.py`) strip diacritics via `unicodedata.normalize('NFD', ...)`.
 
 ### 4. ML Inference Flow
 
-`classify_player_tier()` in the MCP server: load model (lazy) → fetch player stats from NBA API → extract 13 features → normalize with saved scaler params → run inference → return tier + confidence + probability distribution.
+`classify_player_tier()` in the MCP server: load model (lazy) → fetch 2025-26 season stats from ESPN (plus-minus per game = season total ÷ games played) → extract 13 features → normalize with saved scaler params → run inference → return tier + confidence + probability distribution.
 
 ## 5-Tier Classification System
 
-| Tier | Composite Score | Description |
+| Tier | Season percentile (qualified players) | Description |
 |------|----------------|-------------|
-| Elite | ≥0.85 | MVP candidates, superstars |
-| All-Star | ≥0.70 | Top-tier caliber |
-| Starter | ≥0.50 | Quality starters |
-| Rotation | ≥0.30 | Regular bench contributors |
-| Bench | <0.30 | Limited role players |
+| Elite | Top 5% | MVP candidates, superstars (~20 a season) |
+| All-Star | 80-95% | Top-tier caliber |
+| Starter | 45-80% | Quality starters |
+| Rotation | 20-45% | Regular bench contributors |
+| Bench | Bottom 20%, or under 15 games / 10 minutes per game | Limited role players |
 
-Composite score weights: 35% PTS, 20% AST, 15% REB, 15% FG%, 10% +/-, 5% STL+BLK.
+Composite score: weighted z-scores within each season, 35% PTS, 20% AST, 15% REB, 15% FG%, 10% +/-, 5% STL+BLK (`create_tier_labels()` in `classification/data_preprocessing.py`). Classification at inference uses 2025-26 stats (`NBA_STATS_SEASON`, ESPN year 2026), because games played is a feature and a partial season would skew tiers.
 
 ## Adding New MCP Tools
 
@@ -100,7 +102,7 @@ Composite score weights: 35% PTS, 20% AST, 15% REB, 15% FG%, 10% +/-, 5% STL+BLK
 ## Common Pitfalls
 
 - **Large payloads cause Gemini blocks:** Use `aggregate_roster_classifications()` instead of classifying players one-by-one for roster-wide queries.
-- **Player not found:** Player may be inactive in 2025-26, or name needs full Unicode spelling.
+- **Player not found:** Classification needs 2025-26 stats, so rookies and players who sat out that season can't be classified.
 - **UI layout:** Header uses `sticky top-0`; right panel needs `pt-[195px]` top padding to align with left panel.
 - **MyBinder SSL:** `pip-system-certs>=5.0` must be in `binder/environment.yml`.
 

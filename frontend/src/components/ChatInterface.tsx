@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { authHeaders } from '../auth';
 
 interface Message {
   role: 'user' | 'assistant';
@@ -36,7 +37,12 @@ interface PlayerClassification {
   };
 }
 
-const ChatInterface: React.FC = () => {
+interface ChatInterfaceProps {
+  userEmail?: string;
+  onSignOut?: () => void;
+}
+
+const ChatInterface: React.FC<ChatInterfaceProps> = ({ userEmail, onSignOut }) => {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -76,11 +82,18 @@ const ChatInterface: React.FC = () => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...(await authHeaders()),
         },
         body: JSON.stringify({
           messages: [...messages, userMessage].map(m => ({ role: m.role, content: m.content })),
         }),
       });
+
+      if (response.status === 401 && onSignOut) {
+        // Session is no longer valid (expired or revoked): back to the sign-in screen
+        onSignOut();
+        return;
+      }
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -97,7 +110,7 @@ const ChatInterface: React.FC = () => {
         if (jsonMatch) {
           classificationData = JSON.parse(jsonMatch[0]);
         }
-      } catch (e) {
+      } catch {
         // Not a classification response, that's okay
       }
       
@@ -109,7 +122,7 @@ const ChatInterface: React.FC = () => {
         classification: classificationData
       };
       setMessages(prev => [...prev, assistantMessage]);
-    } catch (error) {
+    } catch {
       setMessages(prev => [...prev, {
         role: 'assistant',
         content: "Sorry, I encountered an error connecting to the NBA server.",
@@ -143,6 +156,20 @@ const ChatInterface: React.FC = () => {
                 NBA Intelligence Engine
               </p>
             </div>
+            {onSignOut && (
+              <div className="ml-auto flex items-center gap-3 min-w-0">
+                {userEmail && (
+                  <span className="text-slate-400 text-sm truncate hidden sm:inline">{userEmail}</span>
+                )}
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  className="shrink-0 px-3 py-1.5 rounded-lg text-sm font-medium text-slate-300 border border-white/10 hover:bg-white/5 hover:text-white transition-colors"
+                >
+                  Sign out
+                </button>
+              </div>
+            )}
           </div>
         </header>
 

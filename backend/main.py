@@ -5,22 +5,22 @@ from datetime import datetime
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
-import google.generativeai as genai
-from google.generativeai.types import Tool, FunctionDeclaration
-from google.generativeai import protos
+from google import genai
+from google.genai import types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 # Add backend directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from json_sanitizer import sanitize_tool_response
+from auth import require_user
 
 load_dotenv()
 
@@ -72,10 +72,16 @@ if IS_MYBINDER:
         allow_headers=["*"],
     )
 else:
-    # Local dev: Only allow Vite dev server
+    # Local dev: only the Vite dev server. Deployed: the origins in ALLOWED_ORIGINS
+    # (comma-separated), e.g. https://hooplytics.amplify.app
+    allowed_origins = [
+        origin.strip()
+        for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
+        if origin.strip()
+    ]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:5173"],
+        allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -110,10 +116,20 @@ else:
 
 # Configure Gemini
 api_key = os.getenv("GOOGLE_API_KEY")
+if not api_key and os.getenv("GOOGLE_API_KEY_SECRET_ID"):
+    # On AWS Lambda the key lives in Secrets Manager, not in plain env variables
+    import boto3
+    api_key = boto3.client("secretsmanager").get_secret_value(
+        SecretId=os.environ["GOOGLE_API_KEY_SECRET_ID"]
+    )["SecretString"].strip()
 if not api_key:
     raise ValueError("GOOGLE_API_KEY not found in environment variables")
 
-genai.configure(api_key=api_key)
+client = genai.Client(api_key=api_key)
+
+# Gemini 3 models return "thought signatures" with tool calls that must be sent
+# back on the next turn; the google-genai chat object does that automatically.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
 class Message(BaseModel):
     role: str
@@ -127,7 +143,7 @@ class ChatResponse(BaseModel):
     content: str
     source: Optional[str] = None
 
-def create_combined_tool() -> Tool:
+def create_combined_tool() -> types.Tool:
     """Create a combined tool with Google Search + NBA API functions"""
     # Build function declarations from MCP tools
     function_declarations = []
@@ -148,22 +164,19 @@ def create_combined_tool() -> Tool:
             for prop_value in params["properties"].values():
                 prop_value.pop("title", None)
         
-        # Create FunctionDeclaration
-        func_decl = FunctionDeclaration(
+        # Create FunctionDeclaration (MCP already provides a JSON schema)
+        func_decl = types.FunctionDeclaration(
             name=mcp_tool.name,
             description=mcp_tool.description,
-            parameters=params
+            parameters_json_schema=params
         )
         function_declarations.append(func_decl)
     
-    # Create tool with Google Search + NBA API functions
-    # Note: For google-generativeai 0.8.x, google_search parameter is not yet supported
-    # Google Search grounding works automatically with gemini-2.5-flash
-    combined_tool = Tool(function_declarations=function_declarations)
+    combined_tool = types.Tool(function_declarations=function_declarations)
     return combined_tool
 
 @app.post("/api/chat", response_model=ChatResponse)
-async def chat_endpoint(request: ChatRequest):
+async def chat_endpoint(request: ChatRequest, user: dict = Depends(require_user)):
     global mcp_session
     
     try:
@@ -172,7 +185,7 @@ async def chat_endpoint(request: ChatRequest):
         history = []
         for msg in all_messages[-10:]:  # Limit to last 10 messages
             role = "user" if msg.role == "user" else "model"
-            history.append({"role": role, "parts": [msg.content]})
+            history.append(types.Content(role=role, parts=[types.Part.from_text(text=msg.content)]))
         
         # System instruction
         current_date = datetime.now().strftime("%B %d, %Y at %I:%M %p")
@@ -194,7 +207,7 @@ TOOL USAGE: Use the NBA API tools strategically:
 - Questions like "how many games did [player] win this season?" → use get_standings() to get their team's record
 
 PLAYER CLASSIFICATION TOOL:
-The classify_player_tier(player_name) tool uses a neural network trained on 5 seasons of NBA data (2021-2026) to classify players into performance tiers:
+The classify_player_tier(player_name) tool uses a neural network trained on the last 5 complete NBA seasons (2021-22 through 2025-26) and classifies players from their 2025-26 season stats into performance tiers:
 - Elite: Superstar level (MVP candidates, best players in the league)
 - All-Star: All-Star caliber players
 - Starter: Quality starting players
@@ -214,9 +227,9 @@ DO NOT use your basketball knowledge to answer tier/quality questions - ALWAYS u
 
 ⚠️ CRITICAL: When using classify_player_tier():
 - You MUST use the EXACT tier returned by the tool, NOT your own basketball knowledge
-- The tool classifies based on season performance data (2021-2026), not current real-time stats
+- The tool classifies based on 2025-26 season performance data, not current real-time stats
 - NEVER override or modify the classification result - report it exactly as returned
-- The tool works for any player who played during 2021-2026 seasons
+- The tool works for any player who played in the 2025-26 season
 
 MULTI-PLAYER CLASSIFICATION WORKFLOW:
 When questions require classifying or comparing multiple players or getting tier counts for a team:
@@ -291,7 +304,7 @@ When you receive JSON from a tool, you MUST:
 | Cleveland Cavaliers | East | 11 | 6 | 64.7% | 3 |
 
 **For standings (get_standings):**
-Parse the JSON response, extract: TeamCity, TeamName, Conference, WINS, LOSSES, WinPCT, ConferenceRecord
+Use the team name, conference, seed, wins and losses from the tool result.
 Create a properly formatted Markdown table with headers on one line, separator on the next line, then data rows.
 
 **For live games (get_live_games):**
@@ -309,34 +322,27 @@ If a user asks about anything not related to basketball (politics, weather, cook
 
 Do NOT use this rejection response for ANY basketball-related questions including past games, scores, or historical NBA data."""
 
-        # Create model with safety settings to reduce blocking
-        from google.generativeai.types import HarmCategory, HarmBlockThreshold
+        # Same safety level as before the SDK migration (see agents.md before changing)
+        safety_settings = [
+            types.SafetySetting(category=category, threshold=types.HarmBlockThreshold.BLOCK_NONE)
+            for category in (
+                types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+                types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+                types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+            )
+        ]
         
-        safety_settings = {
-            HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-            HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-            HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-            HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE
-        }
-        
-        model = genai.GenerativeModel(
-            'gemini-2.5-flash',
+        config = types.GenerateContentConfig(
             system_instruction=system_instruction,
-            safety_settings=safety_settings
+            safety_settings=safety_settings,
+            tools=[create_combined_tool()],  # Tools on every turn so Gemini can keep calling them
         )
         
-        chat = model.start_chat(history=history)
+        chat = client.aio.chats.create(model=GEMINI_MODEL, config=config, history=history)
         
-        # Create combined tool
-        combined_tool = create_combined_tool()
-        
-        # Send message with tools
         last_message = request.messages[-1].content
-        
-        response = chat.send_message(
-            last_message,
-            tools=[combined_tool]
-        )
+        response = await chat.send_message(last_message)
         
         source = "Gemini"
         classifier_used = False  # Track if classifier was used
@@ -345,73 +351,52 @@ Do NOT use this rejection response for ANY basketball-related questions includin
         max_iterations = 20  # Reasonable limit for tool orchestration
         iteration = 0
         
-        while response.parts and hasattr(response.parts[0], 'function_call') and response.parts[0].function_call:
+        while response.function_calls:
             iteration += 1
             if iteration > max_iterations:
                 print(f"WARNING: Reached maximum tool call iterations ({max_iterations})")
                 break
-                
-            fc = response.parts[0].function_call
-            tool_name = fc.name
-            args = dict(fc.args)
-            
-            print(f"Tool call #{iteration}: {tool_name}({args})")
             
             if not mcp_session:
                 raise HTTPException(status_code=500, detail="MCP Session not active")
             
-            # Execute tool via MCP
-            tool_result = await mcp_session.call_tool(tool_name, arguments=args)
-            result_text = tool_result.content[0].text
-            
-            # Track if classifier is used
-            if tool_name in ["classify_player_tier", "aggregate_roster_classifications"]:
-                classifier_used = True
-            
-            # Update source attribution
-            if classifier_used:
-                source = "NBA API + ML Classifier"
-            else:
-                source = "NBA API"
-            
-            # Sanitize response
-            summarized_result = sanitize_tool_response(tool_name, result_text)
-            
-            # Send tool result back to Gemini as a proper function response
-            # CRITICAL: Include tools parameter so Gemini knows it can continue making tool calls
-            try:
-                response = chat.send_message(
-                    protos.Content(
-                        parts=[protos.Part(
-                            function_response=protos.FunctionResponse(
-                                name=tool_name,
-                                response={"result": summarized_result}
-                            )
-                        )]
-                    ),
-                    tools=[combined_tool]  # Must include tools to enable continued tool calling
+            # Gemini 3 can request several tools at once; answer all of them in one turn
+            function_responses = []
+            for fc in response.function_calls:
+                tool_name = fc.name
+                args = dict(fc.args or {})
+                print(f"Tool call #{iteration}: {tool_name}({args})")
+                
+                # Execute tool via MCP
+                tool_result = await mcp_session.call_tool(tool_name, arguments=args)
+                result_text = tool_result.content[0].text
+                
+                # Track if classifier is used
+                if tool_name in ["classify_player_tier", "aggregate_roster_classifications"]:
+                    classifier_used = True
+                source = "NBA API + ML Classifier" if classifier_used else "NBA API"
+                
+                # Sanitize response
+                summarized_result = sanitize_tool_response(tool_name, result_text)
+                function_responses.append(
+                    types.Part.from_function_response(name=tool_name, response={"result": summarized_result})
                 )
-            except Exception as e:
-                # Handle cases where Gemini blocks the response
-                if "StopCandidateException" in str(type(e)) or "finish_reason" in str(e):
-                    print(f"WARNING: Response blocked after tool call, returning partial result")
-                    return {
-                        "role": "assistant",
-                        "content": f"I retrieved data from {tool_name}: {summarized_result}",
-                        "source": source
-                    }
-                raise
             
-            # Check if response has more function calls (continue loop) or final answer
-            if not response.parts or not any(hasattr(part, 'function_call') and part.function_call for part in response.parts):
-                # No more function calls - return the final response
-                break
+            response = await chat.send_message(function_responses)
+            
+            # Handle cases where Gemini blocks the response after a tool call
+            if not response.function_calls and not response.text:
+                print("WARNING: Empty or blocked response after tool call, returning partial result")
+                return {
+                    "role": "assistant",
+                    "content": f"I retrieved data from {tool_name}: {summarized_result}",
+                    "source": source
+                }
         
         # Return final response text
         # Check if response has text (no pending function calls)
-        try:
-            response_text = response.text
-        except ValueError:
+        response_text = response.text
+        if response.function_calls or not response_text:
             # Response still has pending function calls - this means we hit max_iterations
             response_text = (
                 "I encountered a processing limit while handling your request. "

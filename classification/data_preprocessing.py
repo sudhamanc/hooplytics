@@ -117,11 +117,11 @@ class NBADataCollector:
         Create performance tier labels based on player statistics.
         
         Tiers:
-        - 0: Bench (Bottom 20%)
-        - 1: Rotation (20-40%)
-        - 2: Starter (40-70%)
-        - 3: All-Star (70-90%)
-        - 4: Elite (Top 10%)
+        - 0: Bench (Bottom 20%, plus players under 15 games or 10 minutes per game)
+        - 1: Rotation (20-45%)
+        - 2: Starter (45-80%)
+        - 3: All-Star (80-95%)
+        - 4: Elite (Top 5%)
         
         Args:
             df: DataFrame with player statistics
@@ -130,42 +130,58 @@ class NBADataCollector:
             DataFrame with added 'TIER' column
         """
         print("Creating performance tier labels...")
-        
-        # Filter players with sufficient playing time (>= 15 games, >= 10 mins per game)
-        df_filtered = df[(df['GP'] >= 15) & (df['MIN'] >= 10.0)].copy()
-        
-        # Create composite score based on multiple weighted stats
-        # Normalize each stat to 0-1 range before weighting
-        df_filtered['PTS_NORM'] = (df_filtered['PTS'] - df_filtered['PTS'].min()) / (df_filtered['PTS'].max() - df_filtered['PTS'].min())
-        df_filtered['REB_NORM'] = (df_filtered['REB'] - df_filtered['REB'].min()) / (df_filtered['REB'].max() - df_filtered['REB'].min())
-        df_filtered['AST_NORM'] = (df_filtered['AST'] - df_filtered['AST'].min()) / (df_filtered['AST'].max() - df_filtered['AST'].min())
-        df_filtered['FG_PCT_NORM'] = (df_filtered['FG_PCT'] - df_filtered['FG_PCT'].min()) / (df_filtered['FG_PCT'].max() - df_filtered['FG_PCT'].min())
-        
-        # Weighted composite score
-        df_filtered['COMPOSITE_SCORE'] = (
-            df_filtered['PTS_NORM'] * 0.40 +      # Points weighted heavily
-            df_filtered['REB_NORM'] * 0.20 +      # Rebounds
-            df_filtered['AST_NORM'] * 0.20 +      # Assists
-            df_filtered['FG_PCT_NORM'] * 0.20     # Efficiency
-        )
-        
-        # Assign tiers based on achievable thresholds
-        # Max composite score is ~0.82, so adjusted bins accordingly
-        df_filtered['TIER'] = pd.cut(
-            df_filtered['COMPOSITE_SCORE'],
-            bins=[0, 0.20, 0.40, 0.60, 0.75, 1.0],
-            labels=[0, 1, 2, 3, 4],  # Bench, Rotation, Starter, All-Star, Elite
+
+        df = df.copy()
+
+        # Players with real playing time (>= 15 games, >= 10 minutes per game) are
+        # ranked against each other. Everyone else is labeled Bench, so the model
+        # also learns what limited-role players look like (they are classified at
+        # inference time too).
+        qualified = (df['GP'] >= 15) & (df['MIN'] >= 10.0)
+
+        # Composite score: weighted z-scores computed within each season, so a
+        # player is compared with the league of his own year and one outlier
+        # can't squash everyone else (the old min-max scaling did that).
+        weights = {
+            'PTS': 0.35,
+            'AST': 0.20,
+            'REB': 0.15,
+            'FG_PCT': 0.15,
+            'PLUS_MINUS': 0.10,
+            'STOCKS': 0.05,   # steals + blocks
+        }
+        df['STOCKS'] = df['STL'] + df['BLK']
+        df['COMPOSITE_SCORE'] = np.nan
+        for season, idx in df[qualified].groupby('SEASON').groups.items():
+            season_df = df.loc[idx]
+            score = sum(
+                w * (season_df[stat] - season_df[stat].mean()) / season_df[stat].std(ddof=0)
+                for stat, w in weights.items()
+            )
+            df.loc[idx, 'COMPOSITE_SCORE'] = score
+
+        # Tiers by percentile of the composite score within each season:
+        # Bench bottom 20%, Rotation 20-45%, Starter 45-80%, All-Star 80-95%, Elite top 5%
+        # (Elite ~20 players a season, roughly the All-NBA teams)
+        df['TIER'] = 0
+        pct = df[qualified].groupby('SEASON')['COMPOSITE_SCORE'].rank(pct=True)
+        df.loc[qualified, 'TIER'] = pd.cut(
+            pct,
+            bins=[0, 0.20, 0.45, 0.80, 0.95, 1.0],
+            labels=[0, 1, 2, 3, 4],
             include_lowest=True
         ).astype(int)
-        
+        df['TIER'] = df['TIER'].astype(int)
+
         # Display tier distribution
-        print("\nTier Distribution:")
-        tier_counts = df_filtered['TIER'].value_counts().sort_index()
+        print(f"\n{qualified.sum()} qualified player-seasons, {(~qualified).sum()} limited-role (labeled Bench)")
+        print("Tier Distribution:")
+        tier_counts = df['TIER'].value_counts().sort_index()
         tier_names = ['Bench', 'Rotation', 'Starter', 'All-Star', 'Elite']
         for tier, count in tier_counts.items():
-            print(f"  {tier_names[tier]}: {count} players ({count/len(df_filtered)*100:.1f}%)")
-        
-        return df_filtered
+            print(f"  {tier_names[tier]}: {count} players ({count/len(df)*100:.1f}%)")
+
+        return df
     
     def preprocess_features(self, df):
         """

@@ -1,20 +1,17 @@
 from mcp.server.fastmcp import FastMCP
-from nba_api.live.nba.endpoints import scoreboard
-from nba_api.stats.endpoints import leaguestandings, playercareerstats, commonplayerinfo, leaguedashplayerstats, commonteamroster
-from nba_api.stats.static import players, teams
 import json
-from datetime import datetime
 from pathlib import Path
 import sys
 import torch
 import numpy as np
-import unicodedata
 
-# Add project root to path for imports
+# Add project root (for the classification package) and this folder (for espn_client) to the path
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
+sys.path.insert(0, str(Path(__file__).parent))
 
 from classification.player_classifier_model import load_model, TierLabels
+import espn_client as espn
 
 # Initialize FastMCP server
 mcp = FastMCP("nba-server")
@@ -31,43 +28,15 @@ def _get_team_roster_data(team_name: str) -> dict:
     Returns dict with team info and player list or error.
     """
     try:
-        # Find team by name
-        nba_teams = teams.find_teams_by_full_name(team_name)
-        
-        # If not found by full name, try abbreviation
-        if not nba_teams:
-            nba_teams = teams.find_team_by_abbreviation(team_name)
-            if nba_teams:
-                nba_teams = [nba_teams]
-        
-        # If still not found, try nickname (e.g., "Lakers")
-        if not nba_teams:
-            all_teams = teams.get_teams()
-            nba_teams = [t for t in all_teams if team_name.lower() in t['full_name'].lower() or team_name.lower() in t['nickname'].lower()]
-        
-        if not nba_teams:
+        team = espn.find_team(team_name)
+        if not team:
             return {"error": f"Team '{team_name}' not found."}
-        
-        team_id = nba_teams[0]['id']
-        team_full_name = nba_teams[0]['full_name']
-        
-        # Get current roster
-        roster = commonteamroster.CommonTeamRoster(team_id=team_id, season='2025-26')
-        roster_data = roster.common_team_roster.get_dict()
-        
-        # Extract player names
-        player_list = []
-        if roster_data and 'data' in roster_data:
-            for player in roster_data['data']:
-                # Player name is typically in index 3
-                if len(player) > 3:
-                    player_list.append(player[3])
-        
+        players = espn.get_roster(team["id"])
         return {
-            "team": team_full_name,
-            "season": "2025-26",
-            "players": player_list,
-            "player_count": len(player_list)
+            "team": team["full_name"],
+            "season": espn.current_season_label(),
+            "players": players,
+            "player_count": len(players)
         }
     except Exception as e:
         return {"error": f"Error fetching team roster: {str(e)}"}
@@ -102,44 +71,32 @@ def get_current_games_with_rosters() -> str:
         }
     """
     try:
-        # Step 1: Get today's games
-        board = scoreboard.ScoreBoard()
-        games_data = board.games.get_dict()
-        
-        result = {
-            "games": [],
-            "total_games": 0
-        }
-        
-        if not games_data:
-            return json.dumps(result, indent=2)
-        
-        # Step 2: For each game, get both team rosters
-        for game in games_data:
-            home_team_name = game.get('homeTeam', {}).get('teamName', '')
-            away_team_name = game.get('awayTeam', {}).get('teamName', '')
-            
-            # Get rosters for both teams
-            home_roster_data = _get_team_roster_data(home_team_name)
-            away_roster_data = _get_team_roster_data(away_team_name)
-            
-            game_info = {
-                "game_id": game.get('gameId', ''),
-                "home_team": home_team_name,
-                "away_team": away_team_name,
-                "home_roster": home_roster_data.get('players', []) if 'error' not in home_roster_data else [],
-                "away_roster": away_roster_data.get('players', []) if 'error' not in away_roster_data else [],
-                "status": game.get('gameStatus', 0),
-                "home_score": game.get('homeTeam', {}).get('score', 0),
-                "away_score": game.get('awayTeam', {}).get('score', 0)
-            }
-            
-            result["games"].append(game_info)
-        
+        games = espn.get_scoreboard()
+        result = {"games": [], "total_games": 0}
+
+        for game in games:
+            home, away = game["homeTeam"], game["awayTeam"]
+
+            def roster(side):
+                try:
+                    return espn.get_roster(side["id"]) if side.get("id") else []
+                except Exception:
+                    return []
+
+            result["games"].append({
+                "game_id": game["gameId"],
+                "home_team": home.get("fullName", ""),
+                "away_team": away.get("fullName", ""),
+                "home_roster": roster(home),
+                "away_roster": roster(away),
+                "status": game["gameStatusText"],
+                "home_score": home.get("score", 0),
+                "away_score": away.get("score", 0)
+            })
+
         result["total_games"] = len(result["games"])
-        
         return json.dumps(result, indent=2)
-        
+
     except Exception as e:
         return json.dumps({"error": f"Error fetching games with rosters: {str(e)}"}, indent=2)
 
@@ -150,9 +107,7 @@ def get_live_games() -> str:
     Returns a JSON string containing game details.
     """
     try:
-        board = scoreboard.ScoreBoard()
-        games = board.games.get_dict()
-        return json.dumps(games, indent=2)
+        return json.dumps(espn.get_scoreboard(), indent=2)
     except Exception as e:
         return f"Error fetching live games: {str(e)}"
 
@@ -163,9 +118,7 @@ def get_standings() -> str:
     Returns a JSON string containing standings.
     """
     try:
-        standings = leaguestandings.LeagueStandings()
-        data = standings.standings.get_dict()
-        return json.dumps(data, indent=2)
+        return json.dumps(espn.get_standings(), indent=2)
     except Exception as e:
         return f"Error fetching standings: {str(e)}"
 
@@ -179,17 +132,31 @@ def get_player_stats(player_name: str) -> str:
         JSON string with player stats.
     """
     try:
-        # Find player by name
-        nba_players = players.find_players_by_full_name(player_name)
-        if not nba_players:
+        match = espn.search_player(player_name)
+        if not match:
             return f"Player '{player_name}' not found."
-        
-        player_id = nba_players[0]['id']
-        
-        # Get career stats
-        career = playercareerstats.PlayerCareerStats(player_id=player_id)
-        stats = career.career_totals_regular_season.get_dict()
-        
+        athlete_id, display_name = match
+
+        career = espn.get_career_averages(athlete_id)
+        if not career:
+            return f"No career statistics found for {display_name}."
+
+        stats = {
+            "name": display_name,
+            "seasons": career.get("seasons"),
+            "first_season": career.get("first_season"),
+            "last_season": career.get("last_season"),
+            "games_played": career.get("gamesPlayed"),
+            "minutes_per_game": career.get("avgMinutes"),
+            "points_per_game": career.get("avgPoints"),
+            "rebounds_per_game": career.get("avgRebounds"),
+            "assists_per_game": career.get("avgAssists"),
+            "steals_per_game": career.get("avgSteals"),
+            "blocks_per_game": career.get("avgBlocks"),
+            "field_goal_percentage": career.get("fieldGoalPct"),
+            "three_point_percentage": career.get("threePointFieldGoalPct"),
+            "free_throw_percentage": career.get("freeThrowPct"),
+        }
         return json.dumps(stats, indent=2)
     except Exception as e:
         return f"Error fetching player stats: {str(e)}"
@@ -204,49 +171,10 @@ def get_team_roster(team_name: str) -> str:
     Returns:
         JSON string with list of player names on the team.
     """
-    try:
-        # Find team by name
-        nba_teams = teams.find_teams_by_full_name(team_name)
-        
-        # If not found by full name, try abbreviation
-        if not nba_teams:
-            nba_teams = teams.find_team_by_abbreviation(team_name)
-            if nba_teams:
-                nba_teams = [nba_teams]
-        
-        # If still not found, try nickname (e.g., "Lakers")
-        if not nba_teams:
-            all_teams = teams.get_teams()
-            nba_teams = [t for t in all_teams if team_name.lower() in t['full_name'].lower() or team_name.lower() in t['nickname'].lower()]
-        
-        if not nba_teams:
-            return f"Team '{team_name}' not found."
-        
-        team_id = nba_teams[0]['id']
-        team_full_name = nba_teams[0]['full_name']
-        
-        # Get current roster
-        roster = commonteamroster.CommonTeamRoster(team_id=team_id, season='2025-26')
-        roster_data = roster.common_team_roster.get_dict()
-        
-        # Extract player names
-        player_list = []
-        if roster_data and 'data' in roster_data:
-            for player in roster_data['data']:
-                # Player name is typically in index 3
-                if len(player) > 3:
-                    player_list.append(player[3])
-        
-        result = {
-            "team": team_full_name,
-            "season": "2025-26",
-            "players": player_list,
-            "player_count": len(player_list)
-        }
-        
-        return json.dumps(result, indent=2)
-    except Exception as e:
-        return f"Error fetching team roster: {str(e)}"
+    result = _get_team_roster_data(team_name)
+    if "error" in result:
+        return result["error"]
+    return json.dumps(result, indent=2)
 
 
 def _load_classification_model():
@@ -300,14 +228,23 @@ def _normalize_features(features_dict):
     return normalized
 
 
+def _classify(features_dict):
+    """Run the classifier on one player's raw features. Returns (tier_id, probabilities)."""
+    features = {name: float(features_dict.get(name, 0.0)) for name in _feature_names}
+    normalized_features = _normalize_features(features)
+    features_tensor = torch.FloatTensor(normalized_features)
+    predicted_class, probabilities = _model.predict(features_tensor)
+    return int(predicted_class[0]), probabilities
+
+
 @mcp.tool()
 def aggregate_roster_classifications(team_name: str) -> str:
     """
     AGGREGATOR TOOL: Classify all players on a team's roster and return tier counts + player lists.
     
     This tool provides a complete classification summary for an entire team roster:
-    - Gets the team's current roster (2025-26 season)
-    - Classifies each player into their performance tier
+    - Gets the team's current roster
+    - Classifies each player into their performance tier from their 2025-26 season stats
     - Aggregates counts by tier (Elite, All-Star, Starter, Rotation, Bench)
     - Lists player names grouped by tier
     
@@ -324,102 +261,50 @@ def aggregate_roster_classifications(team_name: str) -> str:
         JSON string with tier counts and player lists by tier.
     """
     try:
-        # Load model if not already loaded
         _load_classification_model()
-        
-        # Get team roster
+
         roster_data = _get_team_roster_data(team_name)
-        
         if "error" in roster_data:
             return json.dumps(roster_data)
-        
+
         team_full_name = roster_data["team"]
         player_names = roster_data["players"]
-        
-        # Get current season stats for all players
-        stats_data = leaguedashplayerstats.LeagueDashPlayerStats(
-            season='2025-26',
-            per_mode_detailed='PerGame',
-            timeout=30
-        )
-        df = stats_data.get_data_frames()[0]
-        
-        # Normalize name helper
-        def normalize_name(name):
-            nfd = unicodedata.normalize('NFD', name)
-            return ''.join(char for char in nfd if unicodedata.category(char) != 'Mn').lower()
-        
-        # Initialize tier buckets
-        tier_buckets = {
-            "Elite": [],
-            "All-Star": [],
-            "Starter": [],
-            "Rotation": [],
-            "Bench": [],
-            "Not Found": []
-        }
-        
-        # Classify each player
+
+        season_stats = espn.get_season_player_stats()
+
+        tier_buckets = {"Elite": [], "All-Star": [], "Starter": [], "Rotation": [], "Bench": [], "Not Found": []}
+
+        # Match roster names to season stats (exact normalized match only, to avoid
+        # attributing one player's stats to another), then fetch +/- in parallel
+        matched = []
         for player_name in player_names:
+            row = season_stats.get(espn.normalize_name(player_name))
+            if row is None:
+                tier_buckets["Not Found"].append(player_name)
+            else:
+                matched.append((player_name, dict(row)))
+        espn.add_plus_minus([row for _, row in matched])
+
+        for player_name, row in matched:
             try:
-                search_name = normalize_name(player_name)
-                
-                # Find player in stats
-                player_row = None
-                for idx, row in df.iterrows():
-                    if normalize_name(row['PLAYER_NAME']) == search_name:
-                        player_row = row
-                        break
-                
-                if player_row is None:
-                    tier_buckets["Not Found"].append(player_name)
-                    continue
-                
-                # Extract features
-                features = {}
-                for feature_name in _feature_names:
-                    features[feature_name] = float(player_row.get(feature_name, 0.0))
-                
-                # Normalize and predict
-                normalized_features = _normalize_features(features)
-                features_tensor = torch.FloatTensor(normalized_features)
-                predicted_class, probabilities = _model.predict(features_tensor)
-                
-                tier_id = int(predicted_class[0])
-                tier_name = TierLabels.get_tier_name(tier_id)
-                
-                # Add to appropriate bucket
-                tier_buckets[tier_name].append(player_name)
-                
+                tier_id, _ = _classify(row)
+                tier_buckets[TierLabels.get_tier_name(tier_id)].append(player_name)
             except Exception as e:
                 tier_buckets["Not Found"].append(f"{player_name} (error: {str(e)})")
-        
-        # Build result
+
         result = {
             "team": team_full_name,
-            "season": "2025-26",
+            "season": espn.STATS_SEASON_LABEL,
             "total_players": len(player_names),
-            "tier_counts": {
-                "Elite": len(tier_buckets["Elite"]),
-                "All-Star": len(tier_buckets["All-Star"]),
-                "Starter": len(tier_buckets["Starter"]),
-                "Rotation": len(tier_buckets["Rotation"]),
-                "Bench": len(tier_buckets["Bench"])
-            },
-            "players_by_tier": {
-                "Elite": tier_buckets["Elite"],
-                "All-Star": tier_buckets["All-Star"],
-                "Starter": tier_buckets["Starter"],
-                "Rotation": tier_buckets["Rotation"],
-                "Bench": tier_buckets["Bench"]
-            }
+            "tier_counts": {tier: len(tier_buckets[tier]) for tier in ["Elite", "All-Star", "Starter", "Rotation", "Bench"]},
+            "players_by_tier": {tier: tier_buckets[tier] for tier in ["Elite", "All-Star", "Starter", "Rotation", "Bench"]}
         }
-        
+
         if tier_buckets["Not Found"]:
             result["players_not_classified"] = tier_buckets["Not Found"]
-        
+
         return json.dumps(result, indent=2)
-        
+
     except Exception as e:
         return json.dumps({"error": f"Aggregation failed: {str(e)}"})
 
@@ -429,13 +314,14 @@ def classify_player_tier(player_name: str) -> str:
     """
     Classify an NBA player into a performance tier using a trained neural network.
     
-    This tool uses a machine learning model trained on historical player statistics (2021-2026)
-    to classify players from the current 2025-26 season into one of five tiers:
-    - Elite (Top 10%): Superstar players, MVP candidates
-    - All-Star (70-90%): Top-tier players, all-star caliber
-    - Starter (40-70%): Consistent starters with solid production
-    - Rotation (20-40%): Regular contributors off the bench
-    - Bench (Bottom 20%): Limited minutes, developing skills
+    This tool uses a machine learning model trained on the last 5 complete seasons
+    (2021-22 through 2025-26) to classify players from their 2025-26 season stats into
+    one of five tiers, ranked against that season's league:
+    - Elite (top 5%): Superstar players, MVP candidates
+    - All-Star (80-95%): Top-tier players, all-star caliber
+    - Starter (45-80%): Consistent starters with solid production
+    - Rotation (20-45%): Regular contributors off the bench
+    - Bench (bottom 20%, or under 15 games / 10 minutes per game): Limited role
     
     Args:
         player_name: The full name of the player (e.g., "Stephen Curry")
@@ -444,81 +330,35 @@ def classify_player_tier(player_name: str) -> str:
         JSON string with classification results including tier, confidence, and stats.
     """
     try:
-        # Load model if not already loaded
         _load_classification_model()
-        
-        # Get current season player stats (2025-26)
-        stats_data = leaguedashplayerstats.LeagueDashPlayerStats(
-            season='2025-26',
-            per_mode_detailed='PerGame',
-            timeout=30
-        )
-        df = stats_data.get_data_frames()[0]
-        
-        # Normalize both search name and data names for better matching
-        # Remove accents and special characters, convert to lowercase
-        import unicodedata
-        def normalize_name(name):
-            # Normalize unicode to decomposed form, remove accents, lowercase
-            nfd = unicodedata.normalize('NFD', name)
-            return ''.join(char for char in nfd if unicodedata.category(char) != 'Mn').lower()
-        
-        search_name = normalize_name(player_name)
-        
-        # Find player using normalized names
-        player_row = None
-        for idx, row in df.iterrows():
-            if normalize_name(row['PLAYER_NAME']) == search_name:
-                player_row = row
-                break
-        
-        if player_row is None:
-            # Try partial match as fallback
-            for idx, row in df.iterrows():
-                if search_name in normalize_name(row['PLAYER_NAME']) or normalize_name(row['PLAYER_NAME']) in search_name:
-                    player_row = row
-                    break
-        
-        if player_row is None:
-            return f"Player '{player_name}' not found in current season data. Please check the spelling or try a different season."
-        
-        player_data = player_row
-        
-        # Extract features for classification
-        features = {}
-        for feature_name in _feature_names:
-            features[feature_name] = float(player_data.get(feature_name, 0.0))
-        
-        # Normalize features
-        normalized_features = _normalize_features(features)
-        
-        # Convert to tensor
-        features_tensor = torch.FloatTensor(normalized_features)
-        
-        # Predict
-        predicted_class, probabilities = _model.predict(features_tensor)
-        
-        tier_id = int(predicted_class[0])
+
+        season_stats = espn.get_season_player_stats()
+        player_data = espn.find_player_row(player_name, season_stats)
+
+        if player_data is None:
+            return (f"Player '{player_name}' not found in {espn.STATS_SEASON_LABEL} season data. "
+                    "Please check the spelling or try a different player.")
+
+        player_data = dict(player_data)
+        espn.add_plus_minus([player_data])
+
+        tier_id, probabilities = _classify(player_data)
         tier_name = TierLabels.get_tier_name(tier_id)
-        tier_description = TierLabels.get_tier_description(tier_id)
-        tier_color = TierLabels.get_tier_color(tier_id)
-        
-        # Get confidence scores
+
         probs = probabilities[0].numpy()
         confidence = float(probs[tier_id] * 100)
-        
+
         # Return simplified text summary instead of complex JSON
         # This avoids Gemini content policy issues with detailed structured data
-        stats_summary = (
+        return (
             f"{player_data['PLAYER_NAME']} ({player_data.get('TEAM_ABBREVIATION', 'N/A')}) "
-            f"- Classified as {tier_name} tier ({confidence:.1f}% confidence). "
+            f"- Classified as {tier_name} tier ({confidence:.1f}% confidence) based on the "
+            f"{espn.STATS_SEASON_LABEL} season. "
             f"Key stats: {player_data.get('PTS', 0):.1f} PPG, "
             f"{player_data.get('REB', 0):.1f} RPG, "
             f"{player_data.get('AST', 0):.1f} APG in {int(player_data.get('GP', 0))} games."
         )
-        
-        return stats_summary
-        
+
     except FileNotFoundError as e:
         return f"Model not available: {str(e)}. Please run the training pipeline first."
     except Exception as e:
